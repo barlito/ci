@@ -107,8 +107,26 @@ jobs:
       DOCKER_HUB_READ_ONLY_ACCESS_TOKEN: e2e-read-only-token
       e2e-ssh-host-key: ${{ needs.keys.outputs.sshd-host-key }}
 
+  deploy-no-login:
+    needs: [keys, rollback]
+    permissions:
+      contents: read
+      deployments: write
+    uses: ./.github/workflows/swarm-deploy.yaml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ syntax
+    with:
+      environment: e2e
+      working-directory: tests/fixtures/swarm-deploy
+      e2e-local-target: true
+      e2e-tag: v1.1.0
+    secrets:
+      SERVER_USERNAME: runner
+      SERVER_PORT: "2222"
+      SERVER_HOST_KEY: ${{ needs.keys.outputs.host-key-line }}
+      SSH_PRIVATE_KEY: ${{ needs.keys.outputs.client-key }}
+      e2e-ssh-host-key: ${{ needs.keys.outputs.sshd-host-key }}
+
   assert-happy-path:
-    needs: [deploy-full, deploy-update, rollback]
+    needs: [deploy-full, deploy-update, rollback, deploy-no-login]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -148,6 +166,10 @@ jobs:
           expect "$out" 'rollback exported= castor=no'
           expect "$out" 'E2E-SERVED ok v1\.0\.0'
 
+          out=$(log deploy-no-login)
+          expect "$out" 'Docker Hub login skipped'
+          expect "$out" 'deploy\.update TAG=v1\.1\.0 RESTORE= '
+
           ids=$(gh api "repos/$REPO/deployments?environment=e2e&sha=$SHA" --jq '.[].id')
           succeeded=0
           for id in $ids; do
@@ -155,7 +177,7 @@ jobs:
               --jq ".[] | select(.state == \"success\" and (.log_url | contains(\"/actions/runs/$RUN_ID/\"))) | .id" | grep . >/dev/null \
               && succeeded=$((succeeded + 1))
           done
-          [ "$succeeded" -eq 3 ] || { echo "::error::expected 3 successful Deployments of run $RUN_ID for environment e2e, got $succeeded"; exit 1; }
+          [ "$succeeded" -eq 4 ] || { echo "::error::expected 4 successful Deployments of run $RUN_ID for environment e2e, got $succeeded"; exit 1; }
 
   failures:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
@@ -194,4 +216,6 @@ jobs:
             'target-failure::E2E-EVIDENCE-END' \
             'target-timeout::make e2e.hang failed or was interrupted' \
             'target-timeout::deploy.recover exported= castor=no' \
-            'target-timeout::E2E-EVIDENCE-END'
+            'target-timeout::E2E-EVIDENCE-END' \
+            'login-missing-username::secret DOCKER_HUB_USERNAME is not set' \
+            'rollback-login-missing-token::secret DOCKER_HUB_READ_ONLY_ACCESS_TOKEN is not set'

@@ -38,6 +38,57 @@ jobs:
       targets: ""
       compose-files: tests/fixtures/docker-check/no-build-compose.yml
 
+  # Pull requests never write the cache, so the tests opt in with cache-write: always (cache scoped to the PR ref).
+  # On a re-run of the PR both jobs are warm, only the first run of a ref has a cold build.
+  cache-cold:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-check.yaml # zizmor: ignore[self-repository]
+    with:
+      dockerfile: tests/fixtures/docker-check/cache/Dockerfile
+      context: tests/fixtures/docker-check/cache
+      targets: app worker
+      compose-files: tests/fixtures/docker-check/no-build-compose.yml
+      cache-write: always
+
+  cache-warm:
+    needs: cache-cold
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-check.yaml # zizmor: ignore[self-repository]
+    with:
+      dockerfile: tests/fixtures/docker-check/cache/Dockerfile
+      context: tests/fixtures/docker-check/cache
+      targets: app worker
+      compose-files: tests/fixtures/docker-check/no-build-compose.yml
+      cache-write: never
+
+  assert-cache:
+    needs: [cache-cold, cache-warm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Assert the warm run reuses the cached extension layer
+        run: |
+          set -euo pipefail
+          log() {
+            id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate --jq ".jobs[] | select(.name | startswith(\"$1 /\")) | .id" | head -n1)
+            [ -n "$id" ] || { echo "::error::job $1 not found" >&2; exit 1; }
+            gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs"
+          }
+          for job in cache-cold cache-warm; do
+            log "$job" | grep -E 'docker-check build of|gha layer cache write' | sed "s/^/$job: /"
+          done
+          warm=$(log cache-warm)
+          grep -Eq 'CACHED' <<<"$warm" || { echo "::error::warm run has no CACHED layer"; exit 1; }
+          grep -Eq 'gha layer cache write: false' <<<"$warm"
+
   expected-failures:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
@@ -58,4 +109,6 @@ jobs:
           .github/scripts/assert-failure-cases.sh test-docker-check-failures.yaml 2700 \
             'broken-compose::did not find expected' \
             'broken-dockerfile::did not complete successfully' \
-            'missing-env::CONFIG_VERSION is required'
+            'missing-env::CONFIG_VERSION is required' \
+            'invalid-cache-write::Invalid cache-write' \
+            'invalid-cache-from::Invalid cache-from scope'

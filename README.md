@@ -61,7 +61,7 @@ Set on the `production` environment of the consumer repository (repository level
 | secret | `SERVER_USERNAME`, `SERVER_PORT` | deploy, rollback |
 | secret | `SERVER_HOST_KEY` (a `known_hosts` line of the server ed25519 key) | deploy, rollback |
 | secret | `SSH_PRIVATE_KEY` | deploy, rollback |
-| secret | `DOCKER_HUB_USERNAME`, `DOCKER_HUB_READ_ONLY_ACCESS_TOKEN` | deploy, rollback (always logged in, even with `images: ""`), php-ci |
+| secret | `DOCKER_HUB_USERNAME`, `DOCKER_HUB_READ_ONLY_ACCESS_TOKEN` | deploy, rollback (login required when `images` is set, optional otherwise), php-ci |
 
 `php-ci` has no environment: its `DOCKER_HUB_*` secrets must be set at repository level, otherwise the login is skipped.
 
@@ -159,6 +159,8 @@ The deploy job declares the `environment`, so GitHub records a Deployment (tag, 
 
 Stacks without a build (`traefik-base`...) use `swarm-deploy` with `images: ""`, `require-tag: false` and a dedicated `target`, plus `docker-check`.
 
+The Docker Hub login (`DOCKER_HUB_USERNAME` and `DOCKER_HUB_READ_ONLY_ACCESS_TOKEN`) is mandatory when `images` is set. With `images: ""` it is skipped with a `::notice::` when either secret is missing (pulls are then anonymous, subject to Docker Hub rate limits); when both are set it is done as usual. The same applies to `swarm-rollback`.
+
 ### swarm-rollback
 
 Runs `make rollback TAG=<tag> [RESTORE=<restore>]`, only from the default branch. It shares its concurrency group with `swarm-deploy`.
@@ -219,6 +221,10 @@ Builds the given targets without pushing and validates each compose file on its 
 | `context` | `.` | |
 | `compose-files` | `docker-compose-prod.yml` | Space-separated |
 | `compose-env` | | Multiline `KEY=VALUE` dummy values for interpolation |
+| `cache-write` | `default-branch` | `default-branch`, `always` or `never`, see below |
+| `cache-from` | `php-dev` | Space-separated extra gha cache scopes, read only |
+
+The builds use a buildx gha layer cache (no extra permission, `contents: read` is enough). One scope per Dockerfile and target (`docker-check-<hash>-<target>`), `mode=max`, `ignore-error=true`. The cache is **read everywhere and written only on the default branch**, from a run that is not a `pull_request*` event: the caller must therefore also trigger `docker-check` on `push` to the default branch (or on a schedule) for the cache to ever be filled. Pull requests, forks included, can only read the cache of the default branch and of their own ref: GitHub scopes caches by ref, so a pull request cannot write into the default branch cache. `cache-from` lets the check reuse the base layers (system packages, PHP extensions) that `php-ci` writes under the `php-dev` scope when the Dockerfile base is shared; a missing scope is ignored. `cache-write: always` is reserved for the tests of this repository.
 
 ### php-ci
 
