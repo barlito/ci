@@ -1,0 +1,38 @@
+name: test-require-ci-failures
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  missing-workflow:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml # zizmor: ignore[self-repository]
+    with:
+      workflows: does-not-exist.yaml
+
+  never-ran:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml # zizmor: ignore[self-repository]
+    with:
+      workflows: purge-test-images.yaml
+      timeout-minutes: 1
+      poll-interval-seconds: 5
+
+  bad-name:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml # zizmor: ignore[self-repository]
+    with:
+      workflows: .github/workflows/lint.yaml
+
+  bad-timeout:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml # zizmor: ignore[self-repository]
+    with:
+      workflows: lint.yaml
+      timeout-minutes: 120

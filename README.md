@@ -1,6 +1,6 @@
 # ci
 
-Reusable GitHub Actions workflows for Barlito projects: Docker release, Swarm deploy and rollback, image scan, compose check, PHP CI, Dependabot auto-merge.
+Reusable GitHub Actions workflows for Barlito projects: Docker release, CI gate, Swarm deploy and rollback, image scan, compose check, PHP CI, Dependabot auto-merge.
 
 The workflows only do the generic plumbing (tag guard, SSH, registry login, image checks, concurrency, environment). Everything project-specific lives in `make` targets of the consumer repository: **make is the contract**, whatever the language.
 
@@ -17,6 +17,7 @@ jobs:
 | Workflow | Caller trigger | Caller permissions |
 |---|---|---|
 | `docker-release.yaml` | `release: [published]` | `contents: read`, `packages: write` |
+| `require-ci.yaml` | `workflow_call` job, before a release or a deploy | `actions: read` (on that job only) |
 | `swarm-deploy.yaml` | `workflow_dispatch`, run with `--ref vX.Y.Z` | `contents: read`, `deployments: write` |
 | `swarm-rollback.yaml` | `workflow_dispatch` on the default branch | `contents: read`, `deployments: write` |
 | `image-scan.yaml` | any | `contents: read`, `security-events: write` |
@@ -110,6 +111,85 @@ jobs:
     uses: barlito/ci/.github/workflows/docker-release.yaml@v1
     with:
       images: '[{"name":"my-app","target":"app"},{"name":"my-app-worker","target":"worker"}]'
+    secrets: inherit
+```
+
+### require-ci
+
+Opt-in gate: waits until the listed workflows have a **successful** run on the exact commit of the tag being released or deployed. It is a separate reusable workflow that the caller puts in its own job and `needs:`, so the existing callers of `docker-release` and `swarm-deploy` are not affected: those two workflows did not change their permissions nor their inputs. A reusable workflow cannot get more permissions than its caller job grants, and reading the runs needs `actions: read` (also on private repositories): that permission is granted to the gate job only, the release and deploy jobs keep exactly `contents: read` + `packages: write` and `contents: read` + `deployments: write`. The gate runs before any build, registry login or SSH connection.
+
+| Input | Default | |
+|---|---|---|
+| `workflows` | required | Space-separated workflow file names (`ci.yaml`), not paths |
+| `sha` | commit of the caller ref | The tag commit for a release or a deploy; override only for tests |
+| `timeout-minutes` | `20` | 1 to 50. Runs absent or unfinished after that fail the job |
+| `poll-interval-seconds` | `30` | |
+| `skip` | `false` | Emergency bypass: checks nothing, logs a `::warning::` and writes the job summary |
+
+Rules: only runs of the `push`, `workflow_dispatch`, `schedule` and `pull_request` events whose `head_sha` is that commit count (a `pull_request` run on another merge sha is ignored). The latest run of each workflow decides (a rerun that fixes a failure turns it green, a rerun in progress is pending). A failed, cancelled, timed out or skipped latest run fails at once, a missing one is waited for. A merge made with `GITHUB_TOKEN` triggers no `push` run: dispatch the workflow on the default branch (`dispatch-after-merge` of `dependabot-auto-merge`, or `gh workflow run`), a `workflow_dispatch` run counts. The check does not verify that the commit belongs to the default branch.
+
+Release, with or without `images` (the gate is the same, `images` only belongs to the release job):
+
+```yaml
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  require-ci:
+    permissions:
+      actions: read
+    uses: barlito/ci/.github/workflows/require-ci.yaml@v1
+    with:
+      workflows: ci.yaml docker-check.yaml
+
+  release:
+    needs: require-ci
+    permissions:
+      contents: read
+      packages: write
+    uses: barlito/ci/.github/workflows/docker-release.yaml@v1
+    with:
+      images: '[{"name":"my-app","target":"app"}]'
+    secrets: inherit
+```
+
+Deploy, with the emergency bypass exposed as an input of the caller (`swarm-rollback` is never gated: do not put a gate in front of it). Stacks without images (`images: ""`, `require-tag: false`) use the same two jobs with their own `with:`.
+
+```yaml
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip-ci-check:
+        description: Emergency only, deploy without checking the CI of the tag
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  require-ci:
+    permissions:
+      actions: read
+    uses: barlito/ci/.github/workflows/require-ci.yaml@v1
+    with:
+      workflows: ci.yaml
+      skip: ${{ inputs.skip-ci-check }}
+
+  deploy:
+    needs: require-ci
+    permissions:
+      contents: read
+      deployments: write
+    uses: barlito/ci/.github/workflows/swarm-deploy.yaml@v1
+    with:
+      images: barlito/my-app
     secrets: inherit
 ```
 
@@ -294,4 +374,5 @@ make lint   # actionlint + shellcheck, zizmor, SHA pinning check, auto-merge dec
 - Third-party actions are pinned by full commit SHA with a version comment; Dependabot groups their updates weekly. The lint images are pinned by digest in the `Makefile`.
 - Each workflow has a `test-<name>.yaml` that calls it locally (`uses: ./.github/workflows/<name>.yaml`) against a fixture in `tests/fixtures/`.
 - `dependabot-auto-merge.yaml` is tested offline by `tests/dependabot-auto-merge/run.sh`, which extracts the gate and decision functions from the workflow and feeds them fake check runs, statuses and workflow runs (pending, failure, missing required workflow, own-check exclusion). This repository also uses the workflow for its own Dependabot pull requests (`dependabot-merge.yaml`).
+- `require-ci.yaml` is tested offline by `tests/require-ci/run.sh` (same extraction technique: failed, rerun, other sha, pull request head, pending), and end to end by `test-require-ci.yaml` (a real gate, the bypass, and failure cases dispatched from `test-require-ci-failures.yaml`). `test-docker-release.yaml` and `test-swarm-deploy.yaml` put a gate job in front of the release and deploy jobs, which keep their former permissions.
 - `tests/fixtures/app` is a minimal app implementing the whole make contract. Each target records its call in `$TRACE_FILE` and fails when listed in `FAIL_TARGETS`.

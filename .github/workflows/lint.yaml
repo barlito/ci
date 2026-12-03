@@ -33,3 +33,5 @@ jobs:
         run: make pinning
       - name: Dependabot auto-merge decision logic
         run: make test-automerge
+      - name: require-ci decision logic
+        run: make test-require-ci
