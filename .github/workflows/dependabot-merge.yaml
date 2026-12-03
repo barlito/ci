@@ -1,0 +1,18 @@
+name: dependabot-merge
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
+    uses: ./.github/workflows/dependabot-auto-merge.yaml # zizmor: ignore[self-repository] actionlint rejects the $/ syntax
+    with:
+      required-workflows: lint.yaml
+      dispatch-after-merge: lint.yaml

@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,3 +31,5 @@ jobs:
         run: make zizmor
       - name: Third-party actions pinned by SHA
         run: make pinning
+      - name: Dependabot auto-merge decision logic
+        run: make test-automerge

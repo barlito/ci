@@ -3,12 +3,12 @@ ZIZMOR_IMAGE := ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/repo:ro" -w /repo
 SHELL_SCRIPTS = $(shell git ls-files '*.sh')
 
-.PHONY: help lint actionlint shellcheck zizmor pinning
+.PHONY: help lint actionlint shellcheck zizmor pinning test-automerge
 
 help: ## Show available targets
 	@grep -E '^[a-z.-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "%-12s %s\n", $$1, $$2}'
 
-lint: actionlint shellcheck zizmor pinning ## Run every static check
+lint: actionlint shellcheck zizmor pinning test-automerge ## Run every static check and the offline tests
 
 actionlint: ## Lint workflows (embedded shellcheck on run: blocks)
 	$(DOCKER_RUN) $(ACTIONLINT_IMAGE) -color
@@ -25,3 +25,6 @@ pinning: ## Check that third-party actions are pinned by SHA
 	if bash .github/scripts/check-pinned-actions.sh tests/fixtures/pinning/unpinned >/dev/null; then \
 		echo "Unpinned fixture was not rejected"; exit 1; \
 	fi
+
+test-automerge: ## Test the dependabot-auto-merge decision logic (needs jq)
+	bash tests/dependabot-auto-merge/run.sh
