@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/swarm-deploy.yaml
+      - .github/workflows/require-ci.yaml
       - .github/workflows/swarm-rollback.yaml
       - .github/workflows/test-swarm-deploy.yaml
       - .github/workflows/test-swarm-deploy-failures.yaml
@@ -34,8 +35,18 @@ jobs:
       - id: keys
         run: tests/fixtures/swarm-deploy/gen-keys.sh 127.0.0.1 2222
 
+  # What a consumer adds: a gate job granted actions: read, and a deploy job that keeps exactly its former permissions
+  ci-gate:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml # zizmor: ignore[self-repository]
+    with:
+      workflows: lint.yaml
+      sha: ${{ github.event.pull_request.base.sha }}
+      poll-interval-seconds: 5
+
   deploy-full:
-    needs: keys
+    needs: [keys, ci-gate]
     permissions:
       contents: read
       deployments: write

@@ -22,7 +22,7 @@ on:
         type: string
         default: docker.io
       cache:
-        description: ghcr, gha or none
+        description: ghcr, gha or none. Unless none, the gha layer caches written by docker-check on the default branch are also read
         type: string
         default: ghcr
       platforms:
@@ -134,8 +134,9 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # Exposes the runtime token used to write the gha cache and to read the layer caches of docker-check
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
-        if: inputs.cache == 'gha'
+        if: inputs.cache != 'none'
 
       - name: Login to ghcr.io for the build cache
         if: inputs.cache == 'ghcr'
@@ -178,6 +179,8 @@ jobs:
             if [ -n "$arg" ]; then common+=(--build-arg "$arg"); fi
           done <<<"$BUILD_ARGS"
           common+=(--build-arg "APP_VERSION=$TAG")
+          # Same key as docker-check (tests/gha-scope/run.sh keeps both in sync)
+          key=$(printf '%s\n%s' "$DOCKERFILE" "$CONTEXT" | sha1sum | cut -c1-8)
 
           digests='{}'
           index=0
@@ -198,6 +201,12 @@ jobs:
                 cache_flags=(--cache-from type=gha)
                 if [ "$index" -eq 0 ]; then cache_flags+=(--cache-to "type=gha,mode=max"); fi ;;
             esac
+
+            # Read only: a release runs on a tag ref, which can only restore the caches of its own ref and of the
+            # default branch, where docker-check is the only writer (never on pull requests). A missing scope is ignored.
+            if [ "$CACHE" != none ]; then
+              cache_flags+=(--cache-from "type=gha,scope=docker-check-$key-$target")
+            fi
 
             echo "build-image[$target]"
             metadata="$RUNNER_TEMP/metadata-$index.json"

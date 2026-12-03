@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/docker-release.yaml
+      - .github/workflows/require-ci.yaml
       - tests/fixtures/app/**
       - .github/workflows/test-docker-release.yaml
       - .github/workflows/test-docker-release-failures.yaml
@@ -16,7 +17,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # What a consumer adds: a gate job granted actions: read, and a release job that keeps exactly its former permissions
+  ci-gate:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/require-ci.yaml  # zizmor: ignore[self-repository]
+    with:
+      workflows: lint.yaml
+      sha: ${{ github.event.pull_request.base.sha }}
+      poll-interval-seconds: 5
+
   release-stable:
+    needs: ci-gate
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     permissions:
       contents: read
@@ -145,6 +157,8 @@ jobs:
                 "$RUNNER_TEMP/$prefix.log" > "$RUNNER_TEMP/$prefix-$image.log"
               grep -Fq "importing cache manifest from $CACHE_REF" "$RUNNER_TEMP/$prefix-$image.log" \
                 || fail "$prefix: $image build did not import the cache"
+              grep -Fq 'importing cache manifest from gha:' "$RUNNER_TEMP/$prefix-$image.log" \
+                || fail "$prefix: $image build did not try the docker-check gha cache"
             done
             grep -Fq 'exporting cache to registry' "$RUNNER_TEMP/$prefix-app.log" || fail "$prefix: first image did not export the cache"
             ! grep -Fq 'exporting cache to registry' "$RUNNER_TEMP/$prefix-worker.log" || fail "$prefix: second image exported the cache"

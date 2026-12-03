@@ -3,12 +3,12 @@ ZIZMOR_IMAGE := ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044
 DOCKER_RUN := docker run --rm -v "$(CURDIR):/repo:ro" -w /repo
 SHELL_SCRIPTS = $(shell git ls-files '*.sh')
 
-.PHONY: help lint actionlint shellcheck zizmor pinning test-automerge
+.PHONY: help lint actionlint shellcheck zizmor pinning test-automerge test-require-ci test-gha-scope
 
 help: ## Show available targets
 	@grep -E '^[a-z.-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "%-12s %s\n", $$1, $$2}'
 
-lint: actionlint shellcheck zizmor pinning test-automerge ## Run every static check and the offline tests
+lint: actionlint shellcheck zizmor pinning test-automerge test-require-ci test-gha-scope ## Run every static check and the offline tests
 
 actionlint: ## Lint workflows (embedded shellcheck on run: blocks)
 	$(DOCKER_RUN) $(ACTIONLINT_IMAGE) -color
@@ -28,3 +28,9 @@ pinning: ## Check that third-party actions are pinned by SHA
 
 test-automerge: ## Test the dependabot-auto-merge decision logic (needs jq)
 	bash tests/dependabot-auto-merge/run.sh
+
+test-require-ci: ## Test the require-ci decision logic (needs jq)
+	bash tests/require-ci/run.sh
+
+test-gha-scope: ## Check that docker-release and docker-check compute the same gha cache scope
+	bash tests/gha-scope/run.sh

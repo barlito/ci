@@ -1,0 +1,129 @@
+name: require-ci
+
+on:
+  workflow_call:
+    inputs:
+      workflows:
+        description: Space-separated workflow file names (for example "ci.yaml") that must have a successful latest run on the commit before the jobs that need this one start
+        type: string
+        required: true
+      sha:
+        description: Commit to check, defaults to the commit of the ref of the caller (the tag of a release or of a deploy)
+        type: string
+        default: ""
+      timeout-minutes:
+        description: How long to wait for the runs to appear and finish (1 to 50)
+        type: number
+        default: 20
+      poll-interval-seconds:
+        description: Delay between two looks at the runs
+        type: number
+        default: 30
+      skip:
+        description: Emergency bypass, nothing is checked and a warning is logged. Callers expose it as their own input
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  require-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Only the Actions API is read: the job needs no checkout and no secret. A caller job that uses this
+    # workflow grants actions: read to this job alone, the release and deploy jobs keep their own permissions.
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WORKFLOWS: ${{ inputs.workflows }}
+      SHA: ${{ inputs.sha || github.sha }}
+      TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      POLL_INTERVAL: ${{ inputs.poll-interval-seconds }}
+      SKIP: ${{ inputs.skip }}
+    steps:
+      - name: Wait for the required workflows
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          if [ "$SKIP" = true ]; then
+              echo "::warning::CI CHECK SKIPPED (skip=true): $WORKFLOWS was NOT verified on $SHA, this is an emergency bypass"
+              {
+                  echo "### CI check skipped"
+                  echo "The required workflows (\`$WORKFLOWS\`) were **not** verified on \`$SHA\` (emergency bypass)."
+              } >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+          fi
+          # begin:decide
+          # Reads a JSON array of workflow runs ($1) and the commit ($2). Prints the verdict.
+          # Returns 0 when the latest eligible run succeeded, 1 while it is pending or absent, 2 on a failure.
+          # Eligible: push, workflow_dispatch, schedule, and pull_request only when its head is that exact commit
+          # (a merge commit made with GITHUB_TOKEN has no push run, the caller dispatches the workflow on the default branch).
+          # The latest run is the most recently started one: a rerun counts again.
+          decide() {
+              local runs=$1 sha=$2 latest status conclusion
+              latest=$(jq -c --arg sha "$sha" '
+                  [.[] | select(.head_sha == $sha)
+                       | select(.event == "push" or .event == "workflow_dispatch" or .event == "schedule" or .event == "pull_request")]
+                  | sort_by([.run_started_at // .created_at, .id]) | last // empty' <<<"$runs")
+              if [ -z "$latest" ]; then
+                  echo "missing: no run on this commit yet"
+                  return 1
+              fi
+              status=$(jq -r '.status' <<<"$latest")
+              conclusion=$(jq -r '.conclusion // ""' <<<"$latest")
+              if [ "$status" != completed ]; then
+                  echo "pending: run $(jq -r '.id' <<<"$latest") is $status"
+                  return 1
+              fi
+              if [ "$conclusion" = success ]; then
+                  echo "ok: run $(jq -r '.id' <<<"$latest")"
+                  return 0
+              fi
+              echo "failed: run $(jq -r '.id' <<<"$latest") concluded $conclusion ($(jq -r '.html_url' <<<"$latest"))"
+              return 2
+          }
+          # end:decide
+
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Cannot resolve the commit to check, got '$SHA'"
+          [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ && "$TIMEOUT_MINUTES" -ge 1 && "$TIMEOUT_MINUTES" -le 50 ]] || fail "timeout-minutes must be between 1 and 50"
+          [[ "$POLL_INTERVAL" =~ ^[0-9]+$ && "$POLL_INTERVAL" -ge 1 ]] || fail "poll-interval-seconds must be a positive integer"
+          read -r -d '' -a files <<<"$WORKFLOWS" || true
+          [ "${#files[@]}" -gt 0 ] || fail "workflows is empty"
+          for file in "${files[@]}"; do
+              [[ "$file" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || fail "Invalid workflow file name '$file' (expected a name like ci.yaml, not a path)"
+          done
+
+          echo "Waiting for ${files[*]} on $SHA (at most $TIMEOUT_MINUTES minutes)"
+          error_file=$(mktemp)
+          deadline=$((SECONDS + TIMEOUT_MINUTES * 60))
+          while :; do
+              pending=()
+              for file in "${files[@]}"; do
+                  if ! runs=$(gh api "repos/$GH_REPO/actions/workflows/$file/runs?head_sha=$SHA&per_page=100" --jq '.workflow_runs' 2>"$error_file"); then
+                      if grep -q 'HTTP 404' "$error_file"; then
+                          fail "Workflow $file does not exist in $GH_REPO"
+                      fi
+                      echo "$file: API error, retrying: $(head -n1 "$error_file")"
+                      pending+=("$file")
+                      continue
+                  fi
+                  rc=0
+                  verdict=$(decide "$runs" "$SHA") || rc=$?
+                  echo "$file: $verdict"
+                  case "$rc" in
+                      0) ;;
+                      2) fail "Required workflow $file did not succeed on $SHA: ${verdict#failed: }" ;;
+                      *) pending+=("$file") ;;
+                  esac
+              done
+              if [ "${#pending[@]}" -eq 0 ]; then
+                  echo "Every required workflow succeeded on $SHA"
+                  exit 0
+              fi
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                  fail "Timed out after $TIMEOUT_MINUTES minutes: no successful run of ${pending[*]} on $SHA"
+              fi
+              sleep "$POLL_INTERVAL"
+          done
