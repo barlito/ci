@@ -6,6 +6,7 @@ check=.github/workflows/docker-check.yaml
 release=.github/workflows/docker-release.yaml
 
 key_line() { grep -E '^ +key=\$\(printf ' "$1" | sed -E 's/^ +//'; }
+# shellcheck disable=SC2016
 scope_text() { grep -oE 'docker-check-\$key-\$target' "$1" | sort -u; }
 
 check_key=$(key_line "$check")
