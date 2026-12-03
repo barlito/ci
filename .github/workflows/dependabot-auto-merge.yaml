@@ -1,0 +1,196 @@
+name: dependabot-auto-merge
+
+on:
+  workflow_call:
+    inputs:
+      required-workflows:
+        description: Space-separated workflow file names (for example "ci.yaml") that must have a successful run on the head commit before merging. Required, so a pull request without CI is never merged.
+        type: string
+        required: true
+      update-types:
+        description: Comma-separated Dependabot update types allowed to merge (version-update:semver-patch, version-update:semver-minor). Every updated dependency of the pull request must match.
+        type: string
+        default: version-update:semver-patch
+      dispatch-after-merge:
+        description: Space-separated workflow file names to dispatch on the default branch after the merge (the caller needs workflow_dispatch in them and actions write permission)
+        type: string
+        default: ""
+      wait-timeout-minutes:
+        description: How long to wait for the other checks of the head commit (at most 50)
+        type: number
+        default: 30
+      poll-interval-seconds:
+        description: Delay between two looks at the checks
+        type: number
+        default: 30
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # Both identities must be Dependabot: a human pushing to the Dependabot branch changes the actor,
+    # and the actor alone is spoofable, hence the pull request author as the second condition.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' # zizmor: ignore[bot-conditions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
+    concurrency:
+      group: dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Check the update type
+        id: gate
+        env:
+          ALLOWED: ${{ inputs.update-types }}
+          HIGHEST: ${{ steps.meta.outputs.update-type }}
+          DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          set -euo pipefail
+          # begin:gate
+          # Succeeds only when the highest update type and the type of every updated dependency are allowed.
+          # An empty type (docker digest, git submodule, unknown) never matches.
+          gate() {
+              local allowed=$1 highest=$2 dependencies=$3
+              [ -n "$highest" ] || return 1
+              jq -e --arg allowed "$allowed" --arg highest "$highest" '
+                  ($allowed | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $a
+                  | type == "array" and length > 0
+                  and (($a | index($highest)) != null)
+                  and all(.[]; (.updateType // "") as $t | $t != "" and (($a | index($t)) != null))
+              ' <<<"$dependencies" >/dev/null 2>&1
+          }
+          # end:gate
+          if gate "$ALLOWED" "$HIGHEST" "$DEPENDENCIES"; then
+              echo "merge=true" >>"$GITHUB_OUTPUT"
+          else
+              echo "merge=false" >>"$GITHUB_OUTPUT"
+              echo "::notice::Not auto-merged: update type '${HIGHEST:-none}' is not in '${ALLOWED}' for every updated dependency"
+          fi
+
+      - name: Wait for the other checks
+        id: wait
+        if: steps.gate.outputs.merge == 'true'
+        env:
+          REQUIRED: ${{ inputs.required-workflows }}
+          OWN_RUN_ID: ${{ github.run_id }}
+          TIMEOUT_MINUTES: ${{ inputs.wait-timeout-minutes }}
+          POLL_INTERVAL: ${{ inputs.poll-interval-seconds }}
+        run: |
+          set -euo pipefail
+          # begin:decide
+          # Reads checks.json, statuses.json and runs.json (JSON arrays) from the directory $1.
+          # Prints one line per problem. Returns 0 when everything is green, 1 while something is
+          # pending or missing, 2 on a failure. The run $OWN_RUN_ID (this workflow) is ignored.
+          decide() {
+              local dir=$1 report
+              report=$(jq -n -r \
+                  --slurpfile checks "$dir/checks.json" \
+                  --slurpfile statuses "$dir/statuses.json" \
+                  --slurpfile runs "$dir/runs.json" \
+                  --arg own "$OWN_RUN_ID" --arg required "$REQUIRED" '
+                  def good: . == "success" or . == "skipped" or . == "neutral";
+                  def wf: (.path // "" | split("@")[0] | split("/") | last);
+                  [$runs[0][] | select((.id | tostring) != $own)] as $others
+                  | ([$checks[0][]
+                      | select(((.details_url // "") | contains("/actions/runs/" + $own + "/")) | not)
+                      | {kind: "check-run", name: .name, status: .status, conclusion: (.conclusion // "")}]
+                    + [$statuses[0] | group_by(.context)[] | sort_by(.created_at) | last
+                      | {kind: "status", name: .context,
+                         status: (if .state == "pending" then "pending" else "completed" end),
+                         conclusion: .state}]
+                    + [$others[]
+                      | {kind: "workflow-run", name: (.path // .name), status: .status, conclusion: (.conclusion // "")}]) as $all
+                  | ($all[] | select(.status != "completed") | "pending: \(.kind) \(.name) (\(.status))"),
+                    ($all[] | select(.status == "completed" and (.conclusion | good | not))
+                      | "failed: \(.kind) \(.name) (\(.conclusion))"),
+                    ($required | split("[ ,\n]+"; null) | map(select(. != ""))[] as $name
+                      | [$others[] | select(wf == $name)] as $mine
+                      | if ($mine | length) == 0 then "missing: workflow \($name) has no run on this commit"
+                        elif ([$mine[] | select(.conclusion == "success")] | length) == 0
+                        then "missing: workflow \($name) has no successful run"
+                        else empty end)
+              ')
+              [ -z "$report" ] && return 0
+              printf '%s\n' "$report"
+              if grep -q '^failed:' <<<"$report"; then return 2; fi
+              return 1
+          }
+          # end:decide
+          [ -n "${REQUIRED//[[:space:],]/}" ] || { echo "::error::required-workflows is empty"; exit 1; }
+          dir=$(mktemp -d)
+          fetch() {
+              gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs[]' | jq -s . >"$dir/checks.json"
+              gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/statuses?per_page=100" --jq '.[]' | jq -s . >"$dir/statuses.json"
+              gh api --paginate "repos/$GH_REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --jq '.workflow_runs[]' | jq -s . >"$dir/runs.json"
+          }
+          deadline=$((SECONDS + TIMEOUT_MINUTES * 60))
+          stable=0
+          while :; do
+              sleep "$POLL_INTERVAL"
+              fetch
+              rc=0
+              report=$(decide "$dir") || rc=$?
+              case "$rc" in
+                  0)
+                      stable=$((stable + 1))
+                      if [ "$stable" -ge 2 ]; then
+                          echo "result=ok" >>"$GITHUB_OUTPUT"
+                          echo "Every other check of $HEAD_SHA is green"
+                          exit 0
+                      fi
+                      ;;
+                  2)
+                      echo "$report"
+                      echo "result=failed" >>"$GITHUB_OUTPUT"
+                      echo "::notice::Not auto-merged: a check failed on $HEAD_SHA, merge manually once it is fixed"
+                      exit 0
+                      ;;
+                  *)
+                      stable=0
+                      echo "$report"
+                      ;;
+              esac
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                  echo "::error::Timed out after ${TIMEOUT_MINUTES} minutes waiting for the checks of $HEAD_SHA, not merged"
+                  exit 1
+              fi
+          done
+
+      - name: Merge
+        if: steps.wait.outputs.result == 'ok'
+        run: gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
+
+      - name: Dispatch the workflows on the default branch
+        if: steps.wait.outputs.result == 'ok' && inputs.dispatch-after-merge != ''
+        env:
+          WORKFLOWS: ${{ inputs.dispatch-after-merge }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -uo pipefail
+          # A merge made with GITHUB_TOKEN triggers no push workflow: run them by hand.
+          status=0
+          for workflow in $WORKFLOWS; do
+              if gh workflow run "$workflow" --ref "$DEFAULT_BRANCH"; then
+                  echo "Dispatched $workflow on $DEFAULT_BRANCH"
+              else
+                  echo "::error::Could not dispatch $workflow on $DEFAULT_BRANCH (workflow_dispatch trigger and actions: write needed)"
+                  status=1
+              fi
+          done
+          exit "$status"

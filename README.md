@@ -1,6 +1,6 @@
 # ci
 
-Reusable GitHub Actions workflows for Barlito projects: Docker release, Swarm deploy and rollback, image scan, compose check, PHP CI.
+Reusable GitHub Actions workflows for Barlito projects: Docker release, Swarm deploy and rollback, image scan, compose check, PHP CI, Dependabot auto-merge.
 
 The workflows only do the generic plumbing (tag guard, SSH, registry login, image checks, concurrency, environment). Everything project-specific lives in `make` targets of the consumer repository: **make is the contract**, whatever the language.
 
@@ -22,6 +22,7 @@ jobs:
 | `image-scan.yaml` | any | `contents: read`, `security-events: write` |
 | `docker-check.yaml` | `pull_request` | `contents: read` |
 | `php-ci.yaml` | `pull_request`, `push` | `contents: read` |
+| `dependabot-auto-merge.yaml` | `pull_request` | `contents: write`, `pull-requests: write`, `actions: write`, `checks: read`, `statuses: read` |
 
 A caller must grant at least the permissions of the workflow it calls, even when a step ends up skipped (the SARIF upload of `image-scan` on a private repository, for example).
 
@@ -237,12 +238,60 @@ Starts the CI stack (`make deploy.ci`), runs every check then every test target,
 | `castor` | `true` | |
 | `cache-paths` | | Extra paths to cache, one per line |
 
+### dependabot-auto-merge
+
+Merges a Dependabot pull request once every other check of its head commit is green. It does **not** rely on native auto-merge or on required checks (neither exists on a free private repository): the job itself waits for the checks, then merges.
+
+```yaml
+name: dependabot-auto-merge
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
+    uses: barlito/ci/.github/workflows/dependabot-auto-merge.yaml@v1
+    with:
+      required-workflows: ci.yaml
+      dispatch-after-merge: ci.yaml
+```
+
+| Input | Default | |
+|---|---|---|
+| `required-workflows` | required | Space-separated workflow files that must have a successful run on the head commit. A pull request without CI is never merged |
+| `update-types` | `version-update:semver-patch` | Comma-separated. Add `version-update:semver-minor` to also merge minors (off by default) |
+| `dispatch-after-merge` | | Space-separated workflow files dispatched on the default branch after the merge |
+| `wait-timeout-minutes` | `30` | At most 50. On timeout nothing is merged and the job fails |
+| `poll-interval-seconds` | `30` | |
+
+How it decides:
+
+- The job runs only when `github.actor` and the pull request author are both `dependabot[bot]`. The caller triggers on `pull_request`, never `pull_request_target`, and nothing from the pull request is checked out.
+- `dependabot/fetch-metadata` reports the update type. Both the highest type and the type of **every** updated dependency must be in `update-types`, so a group with one minor is not merged by default, and neither is an update with no type (docker digest, git submodule).
+- On the exact head SHA it then polls check runs, commit statuses and workflow runs (the runs of the `push` event on the Dependabot branch count too), ignoring its own run. Anything pending or queued keeps it waiting, `success`, `skipped` and `neutral` are accepted, any other conclusion (failure, cancelled, timed out, a failed Trivy scan job) means no merge and a notice. Every workflow of `required-workflows` must also have at least one successful run. Two consecutive green looks are needed.
+- The merge is `gh pr merge --squash --match-head-commit <sha>`: if Dependabot pushed again meanwhile, the merge is refused. The job has one concurrency group per pull request with `cancel-in-progress`.
+- A merge made with `GITHUB_TOKEN` triggers no `push` workflow. `dispatch-after-merge` therefore runs `gh workflow run <file> --ref <default branch>` for each listed workflow, which requires `workflow_dispatch` in them and `actions: write`.
+
+What it does not cover: only the workflows that exist on the commit are seen. List in `required-workflows` every workflow that matters (CI, lint, quality, scan), because one that is not listed and not yet started when the job looks is not waited for. An image scan with `fail-on-findings: false` never fails, so it does not block. The merge method must allow squash.
+
+### Dependabot runs
+
+Runs of a `pull_request` triggered by Dependabot get a read-only `GITHUB_TOKEN` and only the Dependabot secrets, unless the workflow raises `permissions:`, which the caller above does. No secret is used here.
+
 ## Development
 
 ```bash
-make lint   # actionlint + shellcheck, zizmor, SHA pinning check (set GH_TOKEN for zizmor online audits)
+make lint   # actionlint + shellcheck, zizmor, SHA pinning check, auto-merge decision tests (needs jq; set GH_TOKEN for zizmor online audits)
 ```
 
 - Third-party actions are pinned by full commit SHA with a version comment; Dependabot groups their updates weekly. The lint images are pinned by digest in the `Makefile`.
 - Each workflow has a `test-<name>.yaml` that calls it locally (`uses: ./.github/workflows/<name>.yaml`) against a fixture in `tests/fixtures/`.
+- `dependabot-auto-merge.yaml` is tested offline by `tests/dependabot-auto-merge/run.sh`, which extracts the gate and decision functions from the workflow and feeds them fake check runs, statuses and workflow runs (pending, failure, missing required workflow, own-check exclusion). This repository also uses the workflow for its own Dependabot pull requests (`dependabot-merge.yaml`).
 - `tests/fixtures/app` is a minimal app implementing the whole make contract. Each target records its call in `$TRACE_FILE` and fails when listed in `FAIL_TARGETS`.
