@@ -163,16 +163,23 @@ jobs:
         run: |
           git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || { echo "::error::Tag $TAG does not exist in the repository"; exit 1; }
 
-      - name: Log in to the registry (read-only token)
+      - name: Log in to the registry (read-only token, optional without images)
         env:
           REGISTRY: ${{ inputs.e2e-local-target && 'localhost:5000' || '' }}
           DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
           DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_READ_ONLY_ACCESS_TOKEN }}
+          IMAGES: ${{ inputs.images }}
         run: |
           set -euo pipefail
-          [ -n "$DOCKER_HUB_USERNAME" ] || { echo "::error::secret DOCKER_HUB_USERNAME is not set"; exit 1; }
-          [ -n "$DOCKER_HUB_TOKEN" ] || { echo "::error::secret DOCKER_HUB_READ_ONLY_ACCESS_TOKEN is not set"; exit 1; }
-          printf '%s' "$DOCKER_HUB_TOKEN" | docker login ${REGISTRY:+"$REGISTRY"} --username "$DOCKER_HUB_USERNAME" --password-stdin
+          if [ -n "$DOCKER_HUB_USERNAME" ] && [ -n "$DOCKER_HUB_TOKEN" ]; then
+            printf '%s' "$DOCKER_HUB_TOKEN" | docker login ${REGISTRY:+"$REGISTRY"} --username "$DOCKER_HUB_USERNAME" --password-stdin
+          elif [ -z "$IMAGES" ]; then
+            echo "::notice::Docker Hub login skipped (DOCKER_HUB_USERNAME and DOCKER_HUB_READ_ONLY_ACCESS_TOKEN are not both set, images is empty): pulls are anonymous"
+          else
+            [ -n "$DOCKER_HUB_USERNAME" ] || echo "::error::secret DOCKER_HUB_USERNAME is not set"
+            [ -n "$DOCKER_HUB_TOKEN" ] || echo "::error::secret DOCKER_HUB_READ_ONLY_ACCESS_TOKEN is not set"
+            exit 1
+          fi
 
       - name: Check that the images exist
         if: inputs.images != ''

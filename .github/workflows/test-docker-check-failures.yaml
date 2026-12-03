@@ -29,3 +29,25 @@ jobs:
     with:
       compose-files: tests/fixtures/app/docker-compose-prod.yml
       compose-env: TAG=v0.0.0
+
+  invalid-cache-write:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-check.yaml # zizmor: ignore[self-repository]
+    with:
+      dockerfile: tests/fixtures/app/Dockerfile
+      context: tests/fixtures/app
+      targets: app
+      compose-files: tests/fixtures/docker-check/no-build-compose.yml
+      cache-write: sometimes
+
+  invalid-cache-from:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-check.yaml # zizmor: ignore[self-repository]
+    with:
+      dockerfile: tests/fixtures/app/Dockerfile
+      context: tests/fixtures/app
+      targets: app
+      compose-files: tests/fixtures/docker-check/no-build-compose.yml
+      cache-from: php-dev,mode=max

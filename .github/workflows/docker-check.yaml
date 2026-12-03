@@ -23,6 +23,16 @@ on:
         description: Multiline KEY=VALUE dummy values used to interpolate the compose files
         type: string
         default: ""
+      cache-write:
+        description: >-
+          When the gha layer cache is written: default-branch (push, schedule or dispatch on the default branch, never on pull requests),
+          always (also from other refs, in a cache scoped to that ref, reserved for the tests of barlito/ci) or never
+        type: string
+        default: default-branch
+      cache-from:
+        description: Space-separated extra gha cache scopes read (never written) to reuse layers, php-ci writes php-dev and worker-dev
+        type: string
+        default: php-dev
 
 permissions: {}
 
@@ -38,15 +48,48 @@ jobs:
       CONTEXT: ${{ inputs.context }}
       COMPOSE_FILES: ${{ inputs.compose-files }}
       COMPOSE_ENV: ${{ inputs.compose-env }}
+      CACHE_WRITE: ${{ inputs.cache-write }}
+      CACHE_FROM: ${{ inputs.cache-from }}
+      # pull_request_target runs on the default branch ref but executes untrusted code: never a writer
+      ON_DEFAULT_BRANCH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !startsWith(github.event_name, 'pull_request') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ inputs.targets != '' }}
+
+      - name: Expose GitHub runtime for the gha layer cache
+        if: ${{ inputs.targets != '' }}
+        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+
       - name: Build targets
         run: |
+          case "$CACHE_WRITE" in
+            default-branch) write=$ON_DEFAULT_BRANCH ;;
+            always) write=true ;;
+            never) write=false ;;
+            *) echo "::error::Invalid cache-write '$CACHE_WRITE' (expected default-branch, always or never)"; exit 1 ;;
+          esac
+          for scope in $CACHE_FROM; do
+            [[ "$scope" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid cache-from scope '$scope'"; exit 1; }
+          done
+          echo "gha layer cache write: $write"
+          # One scope per Dockerfile and target: a shared scope would keep only the manifest of the last target
+          key=$(printf '%s\n%s' "$DOCKERFILE" "$CONTEXT" | sha1sum | cut -c1-8)
           for target in $TARGETS; do
-            docker buildx build --file "$DOCKERFILE" --target "$target" --output type=cacheonly "$CONTEXT"
+            scope="docker-check-$key-$target"
+            args=(--cache-from "type=gha,scope=$scope")
+            for extra in $CACHE_FROM; do
+              args+=(--cache-from "type=gha,scope=$extra")
+            done
+            if [ "$write" = true ]; then
+              args+=(--cache-to "type=gha,scope=$scope,mode=max,ignore-error=true")
+            fi
+            start=$SECONDS
+            docker buildx build --file "$DOCKERFILE" --target "$target" "${args[@]}" --output type=cacheonly "$CONTEXT"
+            echo "::notice::docker-check build of $target took $((SECONDS - start))s"
           done
 
       - name: Validate compose files
