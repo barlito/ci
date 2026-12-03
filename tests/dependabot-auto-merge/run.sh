@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests the gate and decision logic of dependabot-auto-merge.yaml with fake API payloads.
-# The functions are extracted from the workflow itself, between its begin:/end: markers. Needs jq.
+# Tests the gate, verification and decision logic of dependabot-auto-merge.yaml with fake API payloads.
+# The functions are extracted from the workflow itself, between its begin:/end: markers. Needs jq and python3.
 set -euo pipefail
 
 workflow=${1:-.github/workflows/dependabot-auto-merge.yaml}
@@ -110,6 +110,11 @@ REQUIRED="ci.yaml lint.yaml" case_decide "two required workflows, one missing" 1
 REQUIRED="ci.yaml,lint.yaml" case_decide "two required workflows, comma separated" 0 - \
     "$chk_ok" "" "$run_ok,{\"id\":400,\"path\":\".github/workflows/lint.yaml\",\"status\":\"completed\",\"conclusion\":\"success\"}"
 case_decide "nothing at all" 1 "missing" "" "" ""
+
+# --- verify ---
+sed -n '/# begin:verify$/,/# end:verify$/p' "$workflow" | sed -E 's/^ {10}//' >"$tmp/verify.py"
+[ -s "$tmp/verify.py" ] || { echo "markers verify not found in $workflow"; exit 1; }
+python3 -I "$(dirname "$0")/verify_test.py" "$tmp/verify.py" || fail "verify"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures failure(s)"

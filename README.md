@@ -349,6 +349,7 @@ jobs:
 |---|---|---|
 | `required-workflows` | required | Space-separated workflow files that must have a successful run on the head commit. A pull request without CI is never merged |
 | `update-types` | `version-update:semver-patch` | Comma-separated. Add `version-update:semver-minor` to also merge minors (off by default) |
+| `transitive-update-types` | | Comma-separated update types **also** allowed for transitive lock file changes. Empty means no exception: they follow `update-types` |
 | `dispatch-after-merge` | | Space-separated workflow files dispatched on the default branch after the merge |
 | `wait-timeout-minutes` | `30` | At most 50. On timeout nothing is merged and the job fails |
 | `poll-interval-seconds` | `30` | |
@@ -357,11 +358,29 @@ How it decides:
 
 - The job runs only when `github.actor` and the pull request author are both `dependabot[bot]`. The caller triggers on `pull_request`, never `pull_request_target`, and nothing from the pull request is checked out.
 - `dependabot/fetch-metadata` reports the update type. Both the highest type and the type of **every** updated dependency must be in `update-types`, so a group with one minor is not merged by default, and neither is an update with no type (docker digest, git submodule).
+- That metadata is only a first filter: Dependabot's commit YAML can be stale (patches announced while the lock file took a minor). The job then reads the changed files through the API, at the merge base and at the head SHA, and computes the update types itself. See [below](#what-the-diff-verification-accepts).
 - On the exact head SHA it then polls check runs, commit statuses and workflow runs (the runs of the `push` event on the Dependabot branch count too), ignoring its own run. Anything pending or queued keeps it waiting, `success`, `skipped` and `neutral` are accepted, any other conclusion (failure, cancelled, timed out, a failed Trivy scan job) means no merge and a notice. Every workflow of `required-workflows` must also have at least one successful run. Two consecutive green looks are needed.
 - The merge is `gh pr merge --squash --match-head-commit <sha>`: if Dependabot pushed again meanwhile, the merge is refused. The job has one concurrency group per pull request with `cancel-in-progress`.
 - A merge made with `GITHUB_TOKEN` triggers no `push` workflow. `dispatch-after-merge` therefore runs `gh workflow run <file> --ref <default branch>` for each listed workflow, which requires `workflow_dispatch` in them and `actions: write`.
 
-What it does not cover: only the workflows that exist on the commit are seen. List in `required-workflows` every workflow that matters (CI, lint, quality, scan), because one that is not listed and not yet started when the job looks is not waited for. An image scan with `fail-on-findings: false` never fails, so it does not block. The merge method must allow squash.
+#### What the diff verification accepts
+
+The head must be a single verified Dependabot commit that only modifies files of one ecosystem. Versions must be plain `X.Y.Z` (optional `v`) and go up. A `0.x` minor is a minor, not a patch. Anything else, including any error or any disagreement between the metadata, the commit text and the diff, is not merged and leaves a notice.
+
+| Ecosystem | Files | What is compared |
+|---|---|---|
+| composer, npm | `composer.lock` / `package-lock.json` (v2, v3), with or without its manifest | Every package of the lock file (`packages` and `packages-dev`, or `packages`). The manifest may only change the version of dependencies that Dependabot names |
+| github-actions | `.github/workflows/*.yaml`, `action.yaml` | `uses:` lines with a full `X.Y.Z` tag, or a commit SHA with a `# vX.Y.Z` comment (both tags are resolved through the API and must be these commits) |
+| docker, docker-compose | Dockerfiles, compose files | `FROM` and `image:` lines whose tag is exactly `X.Y.Z`, without suffix or digest |
+| others (git submodules, yarn, pnpm, pip...) | | Never merged |
+
+Policy for lock files:
+
+- Dependencies named by Dependabot and direct dependencies must be within `update-types`.
+- Transitive changes must be too, by default. So a patch that drags a transitive minor (`symfony/polyfill-*`, `*-contracts`) is **not** merged. `transitive-update-types: version-update:semver-minor` relaxes this for transitive packages only. A major is never merged.
+- An added or removed package, a moved origin (repository or registry host), or content that changes under the same version is not merged.
+
+What it does not cover: only the workflows that exist on the commit are seen. List in `required-workflows` every workflow that matters (CI, lint, quality, scan), because one that is not listed and not yet started when the job looks is not waited for. An image scan with `fail-on-findings: false` never fails, so it does not block. The merge method must allow squash. The diff verification reads what the lock file declares, not the content of the packages. A tag is trusted to be what it says, and the files are compared with the merge base: a default branch that moved since is left to Git conflict detection.
 
 ### Dependabot runs
 
@@ -370,11 +389,11 @@ Runs of a `pull_request` triggered by Dependabot get a read-only `GITHUB_TOKEN` 
 ## Development
 
 ```bash
-make lint   # actionlint + shellcheck, zizmor, SHA pinning check, auto-merge decision tests (needs jq; set GH_TOKEN for zizmor online audits)
+make lint   # actionlint + shellcheck, zizmor, SHA pinning check, auto-merge decision tests (needs jq and python3; set GH_TOKEN for zizmor online audits)
 ```
 
 - Third-party actions are pinned by full commit SHA with a version comment; Dependabot groups their updates weekly. The lint images are pinned by digest in the `Makefile`.
 - Each workflow has a `test-<name>.yaml` that calls it locally (`uses: ./.github/workflows/<name>.yaml`) against a fixture in `tests/fixtures/`.
-- `dependabot-auto-merge.yaml` is tested offline by `tests/dependabot-auto-merge/run.sh`, which extracts the gate and decision functions from the workflow and feeds them fake check runs, statuses and workflow runs (pending, failure, missing required workflow, own-check exclusion). This repository also uses the workflow for its own Dependabot pull requests (`dependabot-merge.yaml`).
+- `dependabot-auto-merge.yaml` is tested offline by `tests/dependabot-auto-merge/run.sh`, which extracts the gate and decision functions from the workflow and feeds them fake check runs, statuses and workflow runs (pending, failure, missing required workflow, own-check exclusion). The diff verification is extracted the same way and tested by `verify_test.py` (stale metadata, transitive changes, every refusal). This repository also uses the workflow for its own Dependabot pull requests (`dependabot-merge.yaml`).
 - `require-ci.yaml` is tested offline by `tests/require-ci/run.sh` (same extraction technique: failed, rerun, other sha, pull request head, pending), and end to end by `test-require-ci.yaml` (a real gate, the bypass, and failure cases dispatched from `test-require-ci-failures.yaml`). `test-docker-release.yaml` and `test-swarm-deploy.yaml` put a gate job in front of the release and deploy jobs, which keep their former permissions.
 - `tests/fixtures/app` is a minimal app implementing the whole make contract. Each target records its call in `$TRACE_FILE` and fails when listed in `FAIL_TARGETS`.

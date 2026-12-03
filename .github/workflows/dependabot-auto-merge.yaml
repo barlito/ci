@@ -11,6 +11,10 @@ on:
         description: Comma-separated Dependabot update types allowed to merge (version-update:semver-patch, version-update:semver-minor). Every updated dependency of the pull request must match.
         type: string
         default: version-update:semver-patch
+      transitive-update-types:
+        description: Comma-separated update types also allowed for transitive lock file changes (not named by Dependabot, not in the manifest). Empty means the same as update-types; major is never allowed.
+        type: string
+        default: ""
       dispatch-after-merge:
         description: Space-separated workflow file names to dispatch on the default branch after the merge (the caller needs workflow_dispatch in them and actions write permission)
         type: string
@@ -83,9 +87,299 @@ jobs:
               echo "::notice::Not auto-merged: update type '${HIGHEST:-none}' is not in '${ALLOWED}' for every updated dependency"
           fi
 
+      - name: Verify the versions the pull request really changes
+        id: verify
+        if: steps.gate.outputs.merge == 'true'
+        shell: python3 -I {0}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          ALLOWED: ${{ inputs.update-types }}
+          TRANSITIVE: ${{ inputs.transitive-update-types }}
+          DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          # begin:verify
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import PurePosixPath as Path
+          from urllib.parse import quote, urlsplit
+
+          LOCKS = {
+              "composer": ("composer.json", "composer.lock", ("require", "require-dev")),
+              "npm_and_yarn": ("package.json", "package-lock.json",
+                               ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")),
+          }
+          IMAGE = r"(?P<name>(?:[\w.-]+(?::\d+)?/)?[\w./-]+):(?P<ref>v?\d+\.\d+\.\d+)"
+          DOCKERFILE = re.compile(rf"(?P<pre>\s*FROM\s+(?:--platform=\S+\s+)?){IMAGE}(?P<tail>(?:\s+AS\s+\S+)?\s*)", re.I)
+          COMPOSE = re.compile(rf"(?P<pre>\s*(?:-\s+)?image:\s*[\"']?){IMAGE}(?P<tail>[\"']?\s*(?:#.*)?)")
+          USES = re.compile(r"(?P<pre>\s*(?:-\s+)?uses:\s*[\"']?)(?P<name>[\w.-]+/[\w.-]+(?:/[\w./-]+)?)@(?P<ref>[\w.-]+)"
+                            r"(?P<quote>[\"']?)(?:\s+#\s*(?P<comment>v?\d+\.\d+\.\d+))?(?P<tail>(?:\s.*)?)")
+
+
+          class Refused(Exception):
+              pass
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise Refused(reason)
+
+
+          def bare(version):
+              return re.sub(r"^[vV]", "", version or "")
+
+
+          def semver(version):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", bare(version), re.ASCII)
+              require(match, f"'{version}' is not a plain X.Y.Z version")
+              return tuple(map(int, match.groups()))
+
+
+          def update_type(old, new):
+              a, b = semver(old), semver(new)
+              require(b > a, f"{old} to {new} is not an upgrade")
+              level = "major" if a[0] != b[0] else "minor" if a[1] != b[1] else "patch"
+              return f"version-update:semver-{level}"
+
+
+          def change(names, old, new, direct=True):
+              return {"names": set(names), "old": bare(old), "new": bare(new), "direct": direct}
+
+
+          def composer_packages(lock):
+              packages = {}
+              for section in ("packages", "packages-dev"):
+                  for package in lock[section]:
+                      key = (section, package["name"].lower())
+                      require(key not in packages, f"{key[1]} is listed twice in the lock file")
+                      source, dist = package.get("source") or {}, package.get("dist") or {}
+                      packages[key] = {
+                          "name": key[1], "version": package["version"],
+                          "origin": [source.get("type"), source.get("url"), dist.get("type"),
+                                     urlsplit(dist.get("url") or "").netloc, package.get("type")],
+                          "pin": [source, dist] + [package.get(k) for k in (
+                              "require", "replace", "provide", "conflict", "autoload", "bin", "extra")],
+                      }
+              settings = {k: lock.get(k) or None for k in (
+                  "aliases", "minimum-stability", "stability-flags", "prefer-stable", "prefer-lowest",
+                  "platform", "platform-dev", "platform-overrides")}
+              return packages, settings
+
+
+          def npm_packages(lock):
+              require(lock.get("lockfileVersion") in (2, 3), "unsupported npm lockfileVersion")
+              packages, settings = {}, {"lockfileVersion": lock["lockfileVersion"]}
+              for path, package in lock["packages"].items():
+                  if "node_modules/" not in path:
+                      settings[path] = {k: v for k, v in package.items() if k not in LOCKS["npm_and_yarn"][2]}
+                      continue
+                  resolved = package.get("resolved")
+                  packages[path] = {
+                      "name": path.rsplit("node_modules/", 1)[1], "version": package.get("version"),
+                      "origin": [package.get("name"), package.get("link"), urlsplit(resolved or "")[:2]],
+                      "pin": [resolved, package.get("integrity")],
+                  }
+              return packages, settings
+
+
+          def lock_changes(ecosystem, base, head, direct):
+              parse = composer_packages if ecosystem == "composer" else npm_packages
+              (before, settings), (after, new_settings) = parse(base), parse(head)
+              require(settings == new_settings, "the lock file changes more than packages")
+              for verb, keys in (("adds", after.keys() - before.keys()), ("removes", before.keys() - after.keys())):
+                  names = sorted({(after | before)[k]["name"] for k in keys})
+                  require(not names, f"the lock file {verb} {', '.join(names)}")
+              changes = []
+              for key, old in before.items():
+                  new = after[key]
+                  require(old["origin"] == new["origin"], f"the origin of {old['name']} changes")
+                  if old["version"] != new["version"]:
+                      changes.append(change([old["name"]], old["version"], new["version"], old["name"] in direct))
+                  else:
+                      require(old["pin"] == new["pin"], f"{old['name']} changes without a new version")
+              return changes
+
+
+          def verify_locks(ecosystem, files, read, claimed):
+              manifest_name, lock_name, sections = LOCKS[ecosystem]
+              unexpected = sorted(f for f in files if Path(f).name not in (manifest_name, lock_name))
+              require(not unexpected, f"unexpected changed file {', '.join(unexpected)}")
+              changes = []
+              for directory in sorted({Path(f).parent for f in files}):
+                  manifest, lock = str(directory / manifest_name), str(directory / lock_name)
+                  require(lock in files, f"{manifest} changes without {lock_name}")
+                  base, head = (json.loads(read(side, lock)) for side in ("base", "head"))
+                  after = json.loads(read("head", manifest))
+                  if manifest in files:
+                      before = json.loads(read("base", manifest))
+                      for section in sections:
+                          old, new = before.pop(section, {}), after.get(section, {})
+                          require(old.keys() == new.keys(), f"{manifest} adds or removes a dependency")
+                          edited = {name.lower() if ecosystem == "composer" else name for name in old if old[name] != new[name]}
+                          require(edited <= claimed, f"{manifest} changes a dependency Dependabot does not name")
+                      require(before == {k: v for k, v in after.items() if k not in sections},
+                              f"{manifest} changes more than dependency versions")
+                  manifests = [after]
+                  if ecosystem == "npm_and_yarn":
+                      manifests += [p for path, p in head.get("packages", {}).items() if "node_modules/" not in path]
+                  direct = {name if ecosystem != "composer" else name.lower()
+                            for m in manifests for section in sections for name in m.get(section) or {}}
+                  changes += lock_changes(ecosystem, base, head, direct)
+              return changes
+
+
+          def line_pattern(ecosystem, path):
+              name = Path(path).name.lower()
+              if ecosystem == "github_actions":
+                  workflow = re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path)
+                  return USES if workflow or name in ("action.yml", "action.yaml") else None
+              if ecosystem == "docker" and "dockerfile" in name:
+                  return DOCKERFILE
+              if ecosystem in ("docker", "docker_compose") and re.fullmatch(r".*compose.*\.ya?ml", name):
+                  return COMPOSE
+              return None
+
+
+          def action_version(match, tag_sha):
+              ref, comment = match["ref"], match["comment"]
+              if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                  return ref
+              require(comment, f"{match['name']} is pinned by SHA without a version comment")
+              repository = "/".join(match["name"].split("/")[:2])
+              require(tag_sha(repository, comment) == ref, f"{repository} {comment} is not the commit {ref}")
+              return comment
+
+
+          def verify_lines(ecosystem, files, read, tag_sha):
+              changes = []
+              for path in files:
+                  pattern = line_pattern(ecosystem, path)
+                  require(pattern, f"unexpected changed file {path}")
+                  before, after = read("base", path).split("\n"), read("head", path).split("\n")
+                  require(len(before) == len(after), f"{path} adds or removes lines")
+                  for old_line, new_line in zip(before, after):
+                      if old_line == new_line:
+                          continue
+                      old, new = pattern.fullmatch(old_line), pattern.fullmatch(new_line)
+                      require(old and new, f"{path} changes a line that is not a plain version reference")
+                      same = ["pre", "name", "tail"] + (["quote"] if pattern is USES else [])
+                      require([old[k] for k in same] == [new[k] for k in same], f"{path} changes more than a version")
+                      versions = [action_version(m, tag_sha) if pattern is USES else m["ref"] for m in (old, new)]
+                      if pattern is USES:
+                          pinned = [bool(re.fullmatch(r"[0-9a-f]{40}", m["ref"])) for m in (old, new)]
+                          require(pinned[0] == pinned[1], f"{path} changes the way {old['name']} is pinned")
+                          require(pinned[0] or old["comment"] == new["comment"], f"{path} changes more than a version")
+                          names = [old["name"], "/".join(old["name"].split("/")[:2])]
+                      else:
+                          names = [old["name"]]
+                      changes.append(change(names, *versions))
+              return changes
+
+
+          def text_claims(message):
+              text = re.split(r"^---$", message, maxsplit=1, flags=re.M)[0]
+              grouped = re.findall(r"^Updates `(\S+)` from (\S+) to (\S+)$", text, re.M)
+              single = re.findall(r"^Bumps \[?([^\s\]]+)\]?(?:\(\S+\))? from (\S+) to (\S+?)\.$", text, re.M)
+              return [(name, bare(old), bare(new)) for name, old, new in grouped + single]
+
+
+          def types(value):
+              return {t.strip() for t in value.split(",") if t.strip()}
+
+
+          def verify(metadata, message, files, read, tag_sha, allowed, transitive):
+              """Returns the real changes, or raises Refused."""
+              require(isinstance(metadata, list) and metadata, "no Dependabot metadata")
+              ecosystems = {d["packageEcosystem"] for d in metadata}
+              require(len(ecosystems) == 1, "several ecosystems")
+              ecosystem = ecosystems.pop()
+              require(ecosystem in (*LOCKS, "github_actions", "docker", "docker_compose"),
+                      f"the versions of '{ecosystem}' cannot be verified")
+              require(files and all(f["status"] == "modified" for f in files), "a file is added, removed or renamed")
+              paths = [f["filename"] for f in files]
+              normalize = str.lower if ecosystem == "composer" else str
+              texts = [(normalize(n), old, new) for n, old, new in text_claims(message)]
+              named = [(normalize(d["dependencyName"]), bare(d.get("prevVersion")), bare(d.get("newVersion")),
+                        d["updateType"]) for d in metadata]
+              claimed = {n for n, *_ in named}
+
+              if ecosystem in LOCKS:
+                  changes = verify_locks(ecosystem, paths, read, claimed)
+              else:
+                  changes = verify_lines(ecosystem, paths, read, tag_sha)
+                  missing = claimed - {n for n, *_ in texts}
+                  require(not missing, f"the commit message gives no version for {', '.join(sorted(missing))}")
+              require(changes, "no version change found")
+              for c in changes:
+                  c["label"] = f"{sorted(c['names'])[0]} {c['old']} to {c['new']}"
+                  c["type"] = update_type(c["old"], c["new"])
+                  c["named"] = bool(c["names"] & claimed)
+
+              for source, claims in (("metadata", named), ("commit message", [(*t, None) for t in texts])):
+                  for name, old, new, kind in claims:
+                      real = [c for c in changes if name in c["names"]]
+                      require(any(c["new"] == new and c["old"] == (old or c["old"]) and c["type"] == (kind or c["type"])
+                                  for c in real),
+                              f"the {source} says {name} {old or '?'} to {new or '?'} ({kind or 'no type'}), the diff says "
+                              + (", ".join(f"{c['label']} ({c['type']})" for c in real) or "no change"))
+
+              for c in changes:
+                  require(c["named"] or ecosystem in LOCKS, f"{c['label']} is not named by Dependabot")
+                  limit = allowed if c["named"] or c["direct"] else allowed | transitive
+                  limit = limit - {"version-update:semver-major"}
+                  require(c["type"] in limit, f"{c['label']} is {c['type']}"
+                          + ("" if c["named"] or c["direct"] else " (transitive)"))
+              return changes
+
+
+          def gh(path, *options):
+              result = subprocess.run(["gh", "api", path, *options], capture_output=True, timeout=60)
+              require(result.returncode == 0, f"GitHub API error on {path}: {result.stderr.decode(errors='replace')[:200]}")
+              return result.stdout.decode("utf-8")
+
+
+          def verify_pull_request(env):
+              repository, head = env["GH_REPO"], env["HEAD_SHA"]
+              compare = json.loads(gh(f"repos/{repository}/compare/{env['BASE_SHA']}...{head}"))
+              require(compare["total_commits"] == 1 and compare["commits"][0]["sha"] == head, "not a single commit")
+              commit = compare["commits"][0]
+              require((commit["author"] or {}).get("login") == "dependabot[bot]" and commit["commit"]["verification"]["verified"],
+                      "the head commit is not a verified Dependabot commit")
+              require(len(compare["files"]) < 300, "too many files")
+              refs = {"base": compare["merge_base_commit"]["sha"], "head": head}
+
+              def read(side, path):
+                  return gh(f"repos/{repository}/contents/{quote(path)}?ref={refs[side]}",
+                            "-H", "Accept: application/vnd.github.raw+json")
+
+              def tag_sha(action, tag):
+                  return gh(f"repos/{action}/commits/tags/{quote(tag)}", "--jq", ".sha").strip()
+
+              return verify(json.loads(env["DEPENDENCIES"]), commit["commit"]["message"], compare["files"], read, tag_sha,
+                            types(env["ALLOWED"]), types(env["TRANSITIVE"]))
+
+
+          def run(env):
+              try:
+                  for c in verify_pull_request(env):
+                      print(f"{c['label']} ({c['type']}{'' if c['named'] else ', not named by Dependabot'})")
+                  return True
+              except Exception as error:
+                  reason = str(error) if isinstance(error, Refused) else f"cannot verify the diff ({error!r})"
+                  reason = reason.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::notice::Not auto-merged: {reason}")
+                  return False
+          # end:verify
+
+
+          merge = run(os.environ)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"merge={'true' if merge else 'false'}\n")
+
       - name: Wait for the other checks
         id: wait
-        if: steps.gate.outputs.merge == 'true'
+        if: steps.verify.outputs.merge == 'true'
         env:
           REQUIRED: ${{ inputs.required-workflows }}
           OWN_RUN_ID: ${{ github.run_id }}
