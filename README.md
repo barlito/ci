@@ -88,7 +88,7 @@ Builds and pushes one image per target, tagged with the release tag. `latest` mo
 | `dockerfile` | `Dockerfile` | Path relative to the repository root |
 | `namespace` | `barlito` | Prepended to image names without a slash |
 | `registry` | `docker.io` | |
-| `cache` | `ghcr` | `ghcr`, `gha` or `none` |
+| `cache` | `ghcr` | `ghcr`, `gha` or `none`. Unless `none`, the gha layer caches of `docker-check` are also read, see below |
 | `platforms` | `linux/amd64` | |
 | `build-args` | | Multiline `KEY=VALUE`, `APP_VERSION` is always added |
 | `sbom`, `provenance` | `true` | |
@@ -113,6 +113,8 @@ jobs:
       images: '[{"name":"my-app","target":"app"},{"name":"my-app-worker","target":"worker"}]'
     secrets: inherit
 ```
+
+The builds also **read** the gha layer caches that `docker-check` writes on the default branch (scope `docker-check-<sha1 of dockerfile and context, 8 chars>-<target>`, the key is computed the same way in both workflows and `tests/gha-scope/run.sh` fails the lint when they diverge), in addition to the `ghcr` buildcache. It never writes them, needs no extra permission (`contents: read`, `packages: write`), and a missing scope is ignored. A release runs on a tag ref, and GitHub only lets a run restore the caches of its own ref and of the default branch ([restrictions for accessing a cache](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)). The only writer of these scopes is `docker-check` on the default branch from a non-`pull_request*` run, so no cache that a pull request can write is ever read. Keep it that way: do not call `docker-check` with `cache-write: always` from other refs than the tests of this repository (such a cache is scoped to its own ref anyway, and a tag never reads it). The cache only helps once `docker-check` has run on the default branch with the same `dockerfile`, `context` and targets as the release.
 
 ### require-ci
 

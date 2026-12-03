@@ -35,3 +35,5 @@ jobs:
         run: make test-automerge
       - name: require-ci decision logic
         run: make test-require-ci
+      - name: gha cache scope shared by docker-check and docker-release
+        run: make test-gha-scope
