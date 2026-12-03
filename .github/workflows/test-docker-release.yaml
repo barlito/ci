@@ -157,6 +157,8 @@ jobs:
                 "$RUNNER_TEMP/$prefix.log" > "$RUNNER_TEMP/$prefix-$image.log"
               grep -Fq "importing cache manifest from $CACHE_REF" "$RUNNER_TEMP/$prefix-$image.log" \
                 || fail "$prefix: $image build did not import the cache"
+              grep -Fq 'importing cache manifest from gha:' "$RUNNER_TEMP/$prefix-$image.log" \
+                || fail "$prefix: $image build did not try the docker-check gha cache"
             done
             grep -Fq 'exporting cache to registry' "$RUNNER_TEMP/$prefix-app.log" || fail "$prefix: first image did not export the cache"
             ! grep -Fq 'exporting cache to registry' "$RUNNER_TEMP/$prefix-worker.log" || fail "$prefix: second image exported the cache"
